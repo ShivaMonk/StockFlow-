@@ -1,0 +1,6 @@
+{
+  "name": "StockFlow – Inventory & Warehouse Management",
+  "description": "Enterprise Inventory & Warehouse Management System for Global Waves Limited, New Zealand.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

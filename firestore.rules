@@ -1,0 +1,771 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // 0. Global Default-Deny Catch-All
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // Core Identity, Validation & RBAC Primitives
+    // =========================================================================
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isBootstrappedAdmin() {
+      return isSignedIn() && request.auth.token.email == 'patelbiren131095@gmail.com';
+    }
+
+    function hasActiveUserDoc() {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status == 'active';
+    }
+
+    function getUserRole() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role;
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || (hasActiveUserDoc() && getUserRole() == 'Administrator');
+    }
+
+    function isManager() {
+      return isAdmin() || (hasActiveUserDoc() && getUserRole() == 'Warehouse Manager');
+    }
+
+    function isWarehouseOps() {
+      return isManager() || (hasActiveUserDoc() && getUserRole() == 'Warehouse Staff');
+    }
+
+    function isActiveMember() {
+      return isBootstrappedAdmin() || hasActiveUserDoc();
+    }
+
+    function isNonEmptyString(val, maxLen) {
+      return val is string && val.size() >= 1 && val.size() <= maxLen;
+    }
+
+    function isOptionalString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isOptionalNumber(data, field) {
+      return !(field in data) || (data[field] is number);
+    }
+
+    function isValidRole(r) {
+      return r in ['Administrator', 'Warehouse Manager', 'Warehouse Staff', 'Accounts'];
+    }
+
+    // =========================================================================
+    // Entity Validation Blueprints (Strict Schema + Size + Type Guards)
+    // =========================================================================
+
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'role', 'status', 'assignedWarehouseId', 'createdAt', 'updatedAt', 'lastLoginAt'])
+        && isValidId(data.uid)
+        && isNonEmptyString(data.email, 200)
+        && isNonEmptyString(data.displayName, 120)
+        && isValidRole(data.role)
+        && data.status in ['active', 'inactive']
+        && isOptionalString(data, 'assignedWarehouseId', 128)
+        && isNonEmptyString(data.createdAt, 64)
+        && isNonEmptyString(data.updatedAt, 64)
+        && isOptionalString(data, 'lastLoginAt', 64);
+    }
+
+    function isValidUserInvitation(data) {
+      return data.keys().hasAll(['email', 'displayName', 'role', 'status', 'invitedByUid', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['email', 'displayName', 'role', 'status', 'invitedByUid', 'invitedByEmail', 'createdAt', 'updatedAt'])
+        && isNonEmptyString(data.email, 200)
+        && isNonEmptyString(data.displayName, 120)
+        && isValidRole(data.role)
+        && data.status in ['pending', 'accepted', 'revoked']
+        && isValidId(data.invitedByUid)
+        && isOptionalString(data, 'invitedByEmail', 200)
+        && isNonEmptyString(data.createdAt, 64)
+        && isNonEmptyString(data.updatedAt, 64);
+    }
+
+    function isValidWarehouse(data) {
+      return data.keys().hasAll(['code', 'name', 'city', 'country', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['code', 'name', 'address', 'city', 'country', 'timezone', 'managerName', 'status', 'createdAt', 'updatedAt'])
+        && isNonEmptyString(data.code, 32)
+        && isNonEmptyString(data.name, 120)
+        && isOptionalString(data, 'address', 300)
+        && isNonEmptyString(data.city, 80)
+        && isNonEmptyString(data.country, 80)
+        && isOptionalString(data, 'timezone', 64)
+        && isOptionalString(data, 'managerName', 120)
+        && data.status in ['active', 'inactive']
+        && isNonEmptyString(data.createdAt, 64)
+        && isNonEmptyString(data.updatedAt, 64);
+    }
+
+    function isValidLocation(data) {
+      return data.keys().hasAll(['warehouseId', 'locationCode', 'barcode', 'zone', 'aisle', 'rack', 'shelf', 'bin', 'totalCapacity', 'occupiedCapacity', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['warehouseId', 'locationCode', 'barcode', 'zone', 'aisle', 'rack', 'shelf', 'bin', 'totalCapacity', 'occupiedCapacity', 'status', 'createdAt', 'updatedAt'])
+        && isValidId(data.warehouseId)
+        && isNonEmptyString(data.locationCode, 64)
+        && isNonEmptyString(data.barcode, 64)
+        && isNonEmptyString(data.zone, 32)
+        && isNonEmptyString(data.aisle, 32)
+        && isNonEmptyString(data.rack, 32)
+        && isNonEmptyString(data.shelf, 32)
+        && isNonEmptyString(data.bin, 32)
+        && data.totalCapacity is number && data.totalCapacity >= 0 && data.totalCapacity <= 1000000
+        && data.occupiedCapacity is number && data.occupiedCapacity >= 0 && data.occupiedCapacity <= 1000000
+        && data.status in ['active', 'inactive', 'maintenance']
+        && isNonEmptyString(data.createdAt, 64)
+        && isNonEmptyString(data.updatedAt, 64);
+    }
+
+    function isValidProduct(data) {
+      return data.keys().hasAll([
+          'internalSku', 'name', 'barcode', 'category', 'supplier', 'warehouseId',
+          'unitCost', 'landedCostNzd', 'sellingPrice', 'systemStock', 'reservedStock',
+          'availableStock', 'damagedStock', 'incomingStock', 'reorderLevel',
+          'unitsPerCarton', 'cartonQuantity', 'status', 'hasTransactionHistory',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'internalSku', 'supplierSku', 'name', 'description', 'images', 'barcode',
+          'category', 'supplier', 'warehouseId', 'locationCode', 'unitCost',
+          'landedCostNzd', 'sellingPrice', 'openingStock', 'systemStock',
+          'latestPhysicalStock', 'reservedStock', 'availableStock', 'damagedStock',
+          'incomingStock', 'reorderLevel', 'unitsPerCarton', 'cartonQuantity',
+          'weightKg', 'dimensionsCm', 'lastStocktakeDate', 'lastMovementDate',
+          'status', 'hasTransactionHistory', 'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && isNonEmptyString(data.internalSku, 64)
+        && isOptionalString(data, 'supplierSku', 64)
+        && isNonEmptyString(data.name, 180)
+        && isOptionalString(data, 'description', 1000)
+        && (!('images' in data) || (data.images is list && data.images.size() <= 5 && (data.images.size() == 0 || data.images[0] is string)))
+        && isNonEmptyString(data.barcode, 64)
+        && isNonEmptyString(data.category, 80)
+        && isNonEmptyString(data.supplier, 120)
+        && isValidId(data.warehouseId)
+        && isOptionalString(data, 'locationCode', 64)
+        && data.unitCost is number && data.unitCost >= 0
+        && data.landedCostNzd is number && data.landedCostNzd >= 0
+        && data.sellingPrice is number && data.sellingPrice >= 0
+        && isOptionalNumber(data, 'openingStock')
+        && data.systemStock is number
+        && isOptionalNumber(data, 'latestPhysicalStock')
+        && data.reservedStock is number && data.reservedStock >= 0
+        && data.availableStock is number
+        && data.damagedStock is number && data.damagedStock >= 0
+        && data.incomingStock is number && data.incomingStock >= 0
+        && data.reorderLevel is number && data.reorderLevel >= 0
+        && data.unitsPerCarton is number && data.unitsPerCarton >= 1
+        && data.cartonQuantity is number && data.cartonQuantity >= 0
+        && isOptionalNumber(data, 'weightKg')
+        && isOptionalString(data, 'dimensionsCm', 64)
+        && isOptionalString(data, 'lastStocktakeDate', 64)
+        && isOptionalString(data, 'lastMovementDate', 64)
+        && data.status in ['active', 'archived']
+        && data.hasTransactionHistory is bool
+        && isOptionalString(data, 'createdByUid', 128)
+        && isNonEmptyString(data.createdAt, 64)
+        && isNonEmptyString(data.updatedAt, 64);
+    }
+
+    function isValidInventoryBalance(data) {
+      return data.keys().hasAll(['productId', 'internalSku', 'warehouseId', 'locationId', 'locationCode', 'onHand', 'reserved', 'available', 'damaged', 'updatedAt'])
+        && data.keys().hasOnly(['productId', 'internalSku', 'warehouseId', 'locationId', 'locationCode', 'onHand', 'reserved', 'available', 'damaged', 'updatedAt'])
+        && isValidId(data.productId)
+        && isNonEmptyString(data.internalSku, 64)
+        && isValidId(data.warehouseId)
+        && isValidId(data.locationId)
+        && isNonEmptyString(data.locationCode, 64)
+        && data.onHand is number
+        && data.reserved is number && data.reserved >= 0
+        && data.available is number
+        && data.damaged is number && data.damaged >= 0
+        && isNonEmptyString(data.updatedAt, 64);
+    }
+
+    function isValidStockTransaction(data) {
+      return data.keys().hasAll([
+          'idempotencyKey', 'productId', 'internalSku', 'productName', 'warehouseId',
+          'type', 'quantityDelta', 'previousBalance', 'newBalance', 'referenceType',
+          'referenceId', 'performedByUid', 'performedByName', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'idempotencyKey', 'productId', 'internalSku', 'productName', 'warehouseId',
+          'locationCode', 'type', 'quantityDelta', 'previousBalance', 'newBalance',
+          'unitLandedCostNzd', 'referenceType', 'referenceId', 'reason',
+          'performedByUid', 'performedByName', 'createdAt'
+        ])
+        && isNonEmptyString(data.idempotencyKey, 128)
+        && isValidId(data.productId)
+        && isNonEmptyString(data.internalSku, 64)
+        && isNonEmptyString(data.productName, 180)
+        && isValidId(data.warehouseId)
+        && isOptionalString(data, 'locationCode', 64)
+        && data.type in ['OPENING', 'RECEIPT', 'DAMAGE_RECEIPT', 'DISPATCH', 'ADJUSTMENT', 'STOCKTAKE_ADJUSTMENT', 'RETURN_APPROVED', 'TRANSFER_OUT', 'TRANSFER_IN', 'REVERSAL']
+        && data.quantityDelta is number
+        && data.previousBalance is number
+        && data.newBalance is number
+        && isOptionalNumber(data, 'unitLandedCostNzd')
+        && isNonEmptyString(data.referenceType, 64)
+        && isNonEmptyString(data.referenceId, 128)
+        && isOptionalString(data, 'reason', 300)
+        && data.performedByUid == request.auth.uid
+        && isNonEmptyString(data.performedByName, 120)
+        && isNonEmptyString(data.createdAt, 64);
+    }
+
+    function isValidPurchaseOrder(data) {
+      return data.keys().hasAll(['poNumber', 'source', 'supplier', 'warehouseId', 'status', 'lines', 'totalExpectedQty', 'totalReceivedQty', 'createdByUid', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['poNumber', 'source', 'supplier', 'containerNumber', 'warehouseId', 'expectedDate', 'status', 'lines', 'totalExpectedQty', 'totalReceivedQty', 'notes', 'createdByUid', 'createdAt', 'updatedAt'])
+        && isNonEmptyString(data.poNumber, 64)
+        && data.source in ['manual', 'container', 'supplyflow_csv', 'supplyflow_api']
+        && isNonEmptyString(data.supplier, 120)
+        && isOptionalString(data, 'containerNumber', 64)
+        && isValidId(data.warehouseId)
+        && isOptionalString(data, 'expectedDate', 64)
+        && data.status in ['open', 'partially_received', 'received', 'cancelled']
+        && data.lines is list && data.lines.size() <= 100 && (data.lines.size() == 0 || data.lines[0] is map)
+        && data.totalExpectedQty is number && data.totalExpectedQty >= 0
+        && data.totalReceivedQty is number && data.totalReceivedQty >= 0
+        && isOptionalString(data, 'notes', 500)
+        && isValidId(data.createdByUid)
+        && isNonEmptyString(data.createdAt, 64)
+        && isNonEmptyString(data.updatedAt, 64);
+    }
+
+    function isValidReceipt(data) {
+      return data.keys().hasAll(['receiptNumber', 'idempotencyKey', 'receiptType', 'supplier', 'warehouseId', 'status', 'lines', 'receivedByUid', 'receivedByName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['receiptNumber', 'idempotencyKey', 'purchaseOrderId', 'poNumber', 'receiptType', 'supplier', 'warehouseId', 'status', 'lines', 'attachments', 'notes', 'receivedByUid', 'receivedByName', 'confirmedAt', 'createdAt', 'updatedAt'])
+        && isNonEmptyString(data.receiptNumber, 64)
+        && isNonEmptyString(data.idempotencyKey, 128)
+        && isOptionalString(data, 'purchaseOrderId', 128)
+        && isOptionalString(data, 'poNumber', 64)
+        && data.receiptType in ['purchase_order', 'container', 'manual']
+        && isNonEmptyString(data.supplier, 120)
+        && isValidId(data.warehouseId)
+        && data.status in ['draft', 'confirmed']
+        && data.lines is list && data.lines.size() <= 100 && (data.lines.size() == 0 || data.lines[0] is map)
+        && (!('attachments' in data) || (data.attachments is list && data.attachments.size() <= 10 && (data.attachments.size() == 0 || data.attachments[0] is map)))
+        && isOptionalString(data, 'notes', 500)
+        && isValidId(data.receivedByUid)
+        && isNonEmptyString(data.receivedByName, 120)
+        && isOptionalString(data, 'confirmedAt', 64)
+        && isNonEmptyString(data.createdAt, 64)
+        && isNonEmptyString(data.updatedAt, 64);
+    }
+
+    function isValidDispatch(data) {
+      return data.keys().hasAll(['orderNumber', 'idempotencyKey', 'channel', 'customerName', 'warehouseId', 'status', 'lines', 'createdByUid', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['orderNumber', 'idempotencyKey', 'channel', 'customerName', 'shippingAddress', 'warehouseId', 'status', 'lines', 'courier', 'trackingNumber', 'packedCartons', 'notes', 'createdByUid', 'dispatchedByUid', 'dispatchedAt', 'createdAt', 'updatedAt'])
+        && isNonEmptyString(data.orderNumber, 64)
+        && isNonEmptyString(data.idempotencyKey, 128)
+        && data.channel in ['manual', 'shopify_csv', 'tradevine_csv', 'starshipit_csv', 'wholesale']
+        && isNonEmptyString(data.customerName, 140)
+        && isOptionalString(data, 'shippingAddress', 300)
+        && isValidId(data.warehouseId)
+        && data.status in ['draft', 'reserved', 'picking', 'packed', 'dispatched', 'cancelled']
+        && data.lines is list && data.lines.size() <= 100 && (data.lines.size() == 0 || data.lines[0] is map)
+        && isOptionalString(data, 'courier', 80)
+        && isOptionalString(data, 'trackingNumber', 100)
+        && isOptionalNumber(data, 'packedCartons')
+        && isOptionalString(data, 'notes', 500)
+        && isValidId(data.createdByUid)
+        && isOptionalString(data, 'dispatchedByUid', 128)
+        && isOptionalString(data, 'dispatchedAt', 64)
+        && isNonEmptyString(data.createdAt, 64)
+        && isNonEmptyString(data.updatedAt, 64);
+    }
+
+    function isValidReservation(data) {
+      return data.keys().hasAll(['dispatchId', 'orderNumber', 'productId', 'internalSku', 'warehouseId', 'quantity', 'status', 'createdByUid', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['dispatchId', 'orderNumber', 'productId', 'internalSku', 'warehouseId', 'quantity', 'status', 'createdByUid', 'createdAt', 'updatedAt'])
+        && isValidId(data.dispatchId)
+        && isNonEmptyString(data.orderNumber, 64)
+        && isValidId(data.productId)
+        && isNonEmptyString(data.internalSku, 64)
+        && isValidId(data.warehouseId)
+        && data.quantity is number && data.quantity > 0
+        && data.status in ['active', 'fulfilled', 'released']
+        && isValidId(data.createdByUid)
+        && isNonEmptyString(data.createdAt, 64)
+        && isNonEmptyString(data.updatedAt, 64);
+    }
+
+    function isValidStocktake(data) {
+      return data.keys().hasAll(['referenceNumber', 'mode', 'warehouseId', 'blindCount', 'status', 'totalSkus', 'countedSkus', 'createdByUid', 'createdByName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['referenceNumber', 'mode', 'warehouseId', 'scopeLabel', 'blindCount', 'status', 'totalSkus', 'countedSkus', 'totalSystemQty', 'totalPhysicalQty', 'totalVariance', 'absoluteVariance', 'accuracyPercent', 'createdByUid', 'createdByName', 'approvedByUid', 'approvedByName', 'approvedAt', 'createdAt', 'updatedAt'])
+        && isNonEmptyString(data.referenceNumber, 64)
+        && data.mode in ['full_stocktake', 'cycle_count']
+        && isValidId(data.warehouseId)
+        && isOptionalString(data, 'scopeLabel', 180)
+        && data.blindCount is bool
+        && data.status in ['in_progress', 'pending_approval', 'approved', 'rejected']
+        && data.totalSkus is number && data.totalSkus >= 0
+        && data.countedSkus is number && data.countedSkus >= 0
+        && isOptionalNumber(data, 'totalSystemQty')
+        && isOptionalNumber(data, 'totalPhysicalQty')
+        && isOptionalNumber(data, 'totalVariance')
+        && isOptionalNumber(data, 'absoluteVariance')
+        && isOptionalNumber(data, 'accuracyPercent')
+        && isValidId(data.createdByUid)
+        && isNonEmptyString(data.createdByName, 120)
+        && isOptionalString(data, 'approvedByUid', 128)
+        && isOptionalString(data, 'approvedByName', 120)
+        && isOptionalString(data, 'approvedAt', 64)
+        && isNonEmptyString(data.createdAt, 64)
+        && isNonEmptyString(data.updatedAt, 64);
+    }
+
+    function isValidStocktakeLine(data) {
+      return data.keys().hasAll(['stocktakeId', 'productId', 'internalSku', 'productName', 'systemQtySnapshot', 'counted', 'updatedAt'])
+        && data.keys().hasOnly(['stocktakeId', 'productId', 'internalSku', 'barcode', 'productName', 'locationCode', 'systemQtySnapshot', 'physicalQty', 'recountQty', 'variance', 'counted', 'recountRequested', 'countedByUid', 'notes', 'updatedAt'])
+        && isValidId(data.stocktakeId)
+        && isValidId(data.productId)
+        && isNonEmptyString(data.internalSku, 64)
+        && isOptionalString(data, 'barcode', 64)
+        && isNonEmptyString(data.productName, 180)
+        && isOptionalString(data, 'locationCode', 64)
+        && data.systemQtySnapshot is number
+        && isOptionalNumber(data, 'physicalQty')
+        && isOptionalNumber(data, 'recountQty')
+        && isOptionalNumber(data, 'variance')
+        && data.counted is bool
+        && (!('recountRequested' in data) || data.recountRequested is bool)
+        && isOptionalString(data, 'countedByUid', 128)
+        && isOptionalString(data, 'notes', 300)
+        && isNonEmptyString(data.updatedAt, 64);
+    }
+
+    function isValidAdjustment(data) {
+      return data.keys().hasAll(['adjustmentNumber', 'idempotencyKey', 'productId', 'internalSku', 'productName', 'warehouseId', 'reasonCode', 'reasonDetail', 'previousBalance', 'adjustmentQty', 'newBalance', 'status', 'requestedByUid', 'requestedByName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['adjustmentNumber', 'idempotencyKey', 'productId', 'internalSku', 'productName', 'warehouseId', 'locationCode', 'reasonCode', 'reasonDetail', 'previousBalance', 'adjustmentQty', 'newBalance', 'evidenceUrl', 'evidenceNote', 'status', 'requestedByUid', 'requestedByName', 'approvedByUid', 'approvedByName', 'approvedAt', 'createdAt', 'updatedAt'])
+        && isNonEmptyString(data.adjustmentNumber, 64)
+        && isNonEmptyString(data.idempotencyKey, 128)
+        && isValidId(data.productId)
+        && isNonEmptyString(data.internalSku, 64)
+        && isNonEmptyString(data.productName, 180)
+        && isValidId(data.warehouseId)
+        && isOptionalString(data, 'locationCode', 64)
+        && data.reasonCode in ['damage', 'missing_stock', 'found_stock', 'customer_return', 'supplier_shortage', 'incorrect_receiving', 'manual_correction', 'ledger_reversal']
+        && isNonEmptyString(data.reasonDetail, 500)
+        && data.previousBalance is number
+        && data.adjustmentQty is number
+        && data.newBalance is number
+        && isOptionalString(data, 'evidenceUrl', 500)
+        && isOptionalString(data, 'evidenceNote', 300)
+        && data.status in ['pending', 'approved', 'rejected']
+        && isValidId(data.requestedByUid)
+        && isNonEmptyString(data.requestedByName, 120)
+        && isOptionalString(data, 'approvedByUid', 128)
+        && isOptionalString(data, 'approvedByName', 120)
+        && isOptionalString(data, 'approvedAt', 64)
+        && isNonEmptyString(data.createdAt, 64)
+        && isNonEmptyString(data.updatedAt, 64);
+    }
+
+    function isValidTransfer(data) {
+      return data.keys().hasAll(['transferNumber', 'idempotencyKey', 'productId', 'internalSku', 'productName', 'fromWarehouseId', 'fromLocationCode', 'toWarehouseId', 'toLocationCode', 'quantity', 'status', 'performedByUid', 'performedByName', 'createdAt'])
+        && data.keys().hasOnly(['transferNumber', 'idempotencyKey', 'productId', 'internalSku', 'productName', 'fromWarehouseId', 'fromLocationCode', 'toWarehouseId', 'toLocationCode', 'quantity', 'status', 'notes', 'performedByUid', 'performedByName', 'createdAt'])
+        && isNonEmptyString(data.transferNumber, 64)
+        && isNonEmptyString(data.idempotencyKey, 128)
+        && isValidId(data.productId)
+        && isNonEmptyString(data.internalSku, 64)
+        && isNonEmptyString(data.productName, 180)
+        && isValidId(data.fromWarehouseId)
+        && isNonEmptyString(data.fromLocationCode, 64)
+        && isValidId(data.toWarehouseId)
+        && isNonEmptyString(data.toLocationCode, 64)
+        && data.quantity is number && data.quantity > 0
+        && data.status in ['completed', 'cancelled']
+        && isOptionalString(data, 'notes', 300)
+        && data.performedByUid == request.auth.uid
+        && isNonEmptyString(data.performedByName, 120)
+        && isNonEmptyString(data.createdAt, 64);
+    }
+
+    function isValidReturn(data) {
+      return data.keys().hasAll(['returnNumber', 'idempotencyKey', 'customerName', 'productId', 'internalSku', 'productName', 'warehouseId', 'quantity', 'condition', 'reason', 'status', 'requestedByUid', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['returnNumber', 'idempotencyKey', 'orderNumber', 'customerName', 'productId', 'internalSku', 'productName', 'warehouseId', 'quantity', 'condition', 'reason', 'status', 'requestedByUid', 'approvedByUid', 'createdAt', 'updatedAt'])
+        && isNonEmptyString(data.returnNumber, 64)
+        && isNonEmptyString(data.idempotencyKey, 128)
+        && isOptionalString(data, 'orderNumber', 64)
+        && isNonEmptyString(data.customerName, 140)
+        && isValidId(data.productId)
+        && isNonEmptyString(data.internalSku, 64)
+        && isNonEmptyString(data.productName, 180)
+        && isValidId(data.warehouseId)
+        && data.quantity is number && data.quantity > 0
+        && data.condition in ['sellable', 'damaged']
+        && isNonEmptyString(data.reason, 400)
+        && data.status in ['pending', 'approved', 'rejected']
+        && isValidId(data.requestedByUid)
+        && isOptionalString(data, 'approvedByUid', 128)
+        && isNonEmptyString(data.createdAt, 64)
+        && isNonEmptyString(data.updatedAt, 64);
+    }
+
+    function isValidBarcodeScan(data) {
+      return data.keys().hasAll(['barcode', 'context', 'source', 'success', 'matchedType', 'scannedByUid', 'scannedByName', 'createdAt'])
+        && data.keys().hasOnly(['barcode', 'context', 'source', 'success', 'matchedType', 'matchedId', 'matchedLabel', 'warehouseId', 'scannedByUid', 'scannedByName', 'createdAt'])
+        && isNonEmptyString(data.barcode, 128)
+        && data.context in ['lookup', 'receiving', 'dispatch', 'stocktake', 'location']
+        && data.source in ['usb_scanner', 'camera', 'manual']
+        && data.success is bool
+        && data.matchedType in ['product', 'location', 'none']
+        && isOptionalString(data, 'matchedId', 128)
+        && isOptionalString(data, 'matchedLabel', 180)
+        && isOptionalString(data, 'warehouseId', 128)
+        && data.scannedByUid == request.auth.uid
+        && isNonEmptyString(data.scannedByName, 120)
+        && isNonEmptyString(data.createdAt, 64);
+    }
+
+    function isValidNotification(data) {
+      return data.keys().hasAll(['type', 'severity', 'title', 'message', 'targetModule', 'read', 'createdAt'])
+        && data.keys().hasOnly(['type', 'severity', 'title', 'message', 'targetModule', 'targetRecordId', 'targetFilter', 'warehouseId', 'read', 'createdAt'])
+        && data.type in ['low_stock', 'negative_stock', 'discrepancy', 'pending_adjustment', 'incoming_shipment', 'overdue_stocktake', 'damaged_stock']
+        && data.severity in ['critical', 'high', 'medium', 'info']
+        && isNonEmptyString(data.title, 160)
+        && isNonEmptyString(data.message, 400)
+        && isNonEmptyString(data.targetModule, 64)
+        && isOptionalString(data, 'targetRecordId', 128)
+        && isOptionalString(data, 'targetFilter', 64)
+        && isOptionalString(data, 'warehouseId', 128)
+        && data.read is bool
+        && isNonEmptyString(data.createdAt, 64);
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll(['action', 'module', 'entityType', 'entityId', 'summary', 'performedByUid', 'performedByName', 'createdAt'])
+        && data.keys().hasOnly(['action', 'module', 'entityType', 'entityId', 'summary', 'performedByUid', 'performedByEmail', 'performedByName', 'role', 'createdAt'])
+        && isNonEmptyString(data.action, 100)
+        && isNonEmptyString(data.module, 64)
+        && isNonEmptyString(data.entityType, 64)
+        && isNonEmptyString(data.entityId, 128)
+        && isNonEmptyString(data.summary, 400)
+        && data.performedByUid == request.auth.uid
+        && isOptionalString(data, 'performedByEmail', 200)
+        && isNonEmptyString(data.performedByName, 120)
+        && isOptionalString(data, 'role', 64)
+        && isNonEmptyString(data.createdAt, 64);
+    }
+
+    // =========================================================================
+    // Collection Match Blocks (All 20 Collections + Connection Test Covered)
+    // =========================================================================
+
+    // 1. Users (Strict PII Isolation — owner or admin only)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(userId) && isValidUserProfile(incoming()) && (
+        isAdmin() ||
+        (
+          isOwner(userId)
+          && incoming().uid == request.auth.uid
+          && incoming().email == request.auth.token.email
+          && (
+            (isBootstrappedAdmin() && incoming().role == 'Administrator' && incoming().status == 'active') ||
+            (incoming().role == 'Warehouse Staff' && incoming().status == 'active')
+          )
+        )
+      );
+      allow update: if isValidId(userId) && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && (
+          isAdmin() ||
+          (
+            isOwner(userId)
+            && incoming().role == existing().role
+            && incoming().status == existing().status
+            && incoming().email == existing().email
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'assignedWarehouseId', 'lastLoginAt', 'updatedAt'])
+          )
+        );
+      allow delete: if false;
+    }
+
+    // 2. User Invitations (Admin managed; invitee may read own invitation by email)
+    match /user_invitations/{invitationId} {
+      allow get: if isValidId(invitationId) && (isAdmin() || (isSignedIn() && existing().email == request.auth.token.email));
+      allow list: if isAdmin() || (isSignedIn() && resource.data.email == request.auth.token.email);
+      allow create: if isValidId(invitationId) && isAdmin() && isValidUserInvitation(incoming()) && incoming().invitedByUid == request.auth.uid;
+      allow update: if isValidId(invitationId) && isValidUserInvitation(incoming())
+        && incoming().createdAt == existing().createdAt
+        && (
+          isAdmin() ||
+          (isSignedIn() && existing().email == request.auth.token.email && existing().status == 'pending' && incoming().status == 'accepted'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+        );
+      allow delete: if isValidId(invitationId) && isAdmin();
+    }
+
+    // 3. Warehouses
+    match /warehouses/{warehouseId} {
+      allow get: if isValidId(warehouseId) && isActiveMember();
+      allow list: if isActiveMember();
+      allow create: if isValidId(warehouseId) && isManager() && isValidWarehouse(incoming());
+      allow update: if isValidId(warehouseId) && isManager() && isValidWarehouse(incoming())
+        && incoming().createdAt == existing().createdAt;
+      allow delete: if isValidId(warehouseId) && isAdmin();
+    }
+
+    // 4. Locations
+    match /locations/{locationId} {
+      allow get: if isValidId(locationId) && isActiveMember();
+      allow list: if isActiveMember();
+      allow create: if isValidId(locationId) && isManager() && isValidLocation(incoming());
+      allow update: if isValidId(locationId) && isValidLocation(incoming())
+        && incoming().createdAt == existing().createdAt
+        && (
+          isManager() ||
+          (isWarehouseOps() && incoming().diff(existing()).affectedKeys().hasOnly(['occupiedCapacity', 'updatedAt']))
+        );
+      allow delete: if isValidId(locationId) && isAdmin() && existing().occupiedCapacity == 0;
+    }
+
+    // 5. Products (Prevent permanent deletion when hasTransactionHistory == true)
+    match /products/{productId} {
+      allow get: if isValidId(productId) && isActiveMember();
+      allow list: if isActiveMember();
+      allow create: if isValidId(productId) && isManager() && isValidProduct(incoming());
+      allow update: if isValidId(productId) && isValidProduct(incoming())
+        && incoming().createdAt == existing().createdAt
+        && (existing().hasTransactionHistory == false || incoming().hasTransactionHistory == true)
+        && (
+          isManager() ||
+          (isWarehouseOps() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'systemStock', 'latestPhysicalStock', 'reservedStock', 'availableStock',
+            'damagedStock', 'incomingStock', 'cartonQuantity', 'locationCode',
+            'lastStocktakeDate', 'lastMovementDate', 'hasTransactionHistory', 'updatedAt'
+          ]))
+        );
+      allow delete: if isValidId(productId) && isAdmin() && existing().hasTransactionHistory == false;
+    }
+
+    // 6. Inventory Balances
+    match /inventory_balances/{balanceId} {
+      allow get: if isValidId(balanceId) && isActiveMember();
+      allow list: if isActiveMember();
+      allow create: if isValidId(balanceId) && isWarehouseOps() && isValidInventoryBalance(incoming());
+      allow update: if isValidId(balanceId) && isWarehouseOps() && isValidInventoryBalance(incoming());
+      allow delete: if isValidId(balanceId) && isAdmin();
+    }
+
+    // 7. Stock Transactions (Strictly Append-Only Ledger)
+    match /stock_transactions/{transactionId} {
+      allow get: if isValidId(transactionId) && isActiveMember();
+      allow list: if isActiveMember();
+      allow create: if isValidId(transactionId) && isWarehouseOps() && isValidStockTransaction(incoming());
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // 8. Purchase Orders
+    match /purchase_orders/{poId} {
+      allow get: if isValidId(poId) && isActiveMember();
+      allow list: if isActiveMember();
+      allow create: if isValidId(poId) && isManager() && isValidPurchaseOrder(incoming()) && incoming().createdByUid == request.auth.uid;
+      allow update: if isValidId(poId) && isValidPurchaseOrder(incoming())
+        && incoming().createdAt == existing().createdAt
+        && existing().status != 'cancelled'
+        && (
+          isManager() ||
+          (isWarehouseOps() && existing().status in ['open', 'partially_received']
+            && incoming().diff(existing()).affectedKeys().hasOnly(['lines', 'totalReceivedQty', 'status', 'updatedAt']))
+        );
+      allow delete: if isValidId(poId) && isAdmin() && existing().totalReceivedQty == 0;
+    }
+
+    // 9. Receipts (Terminal state locked once confirmed)
+    match /receipts/{receiptId} {
+      allow get: if isValidId(receiptId) && isActiveMember();
+      allow list: if isActiveMember();
+      allow create: if isValidId(receiptId) && isWarehouseOps() && isValidReceipt(incoming()) && incoming().receivedByUid == request.auth.uid;
+      allow update: if isValidId(receiptId) && isWarehouseOps() && isValidReceipt(incoming())
+        && incoming().createdAt == existing().createdAt
+        && existing().status == 'draft'
+        && incoming().diff(existing()).affectedKeys().hasOnly(['lines', 'attachments', 'notes', 'status', 'confirmedAt', 'updatedAt']);
+      allow delete: if isValidId(receiptId) && isManager() && existing().status == 'draft';
+    }
+
+    // 10. Dispatches (Terminal state locked once dispatched/cancelled)
+    match /dispatches/{dispatchId} {
+      allow get: if isValidId(dispatchId) && isActiveMember();
+      allow list: if isActiveMember();
+      allow create: if isValidId(dispatchId) && isWarehouseOps() && isValidDispatch(incoming()) && incoming().createdByUid == request.auth.uid;
+      allow update: if isValidId(dispatchId) && isWarehouseOps() && isValidDispatch(incoming())
+        && incoming().createdAt == existing().createdAt
+        && (
+          isAdmin() ||
+          (existing().status in ['draft', 'reserved', 'picking', 'packed']
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'lines', 'courier', 'trackingNumber', 'packedCartons', 'notes', 'dispatchedByUid', 'dispatchedAt', 'updatedAt'
+            ]))
+        );
+      allow delete: if isValidId(dispatchId) && isManager() && existing().status == 'draft';
+    }
+
+    // 11. Reservations
+    match /reservations/{reservationId} {
+      allow get: if isValidId(reservationId) && isActiveMember();
+      allow list: if isActiveMember();
+      allow create: if isValidId(reservationId) && isWarehouseOps() && isValidReservation(incoming()) && incoming().createdByUid == request.auth.uid;
+      allow update: if isValidId(reservationId) && isWarehouseOps() && isValidReservation(incoming())
+        && incoming().createdAt == existing().createdAt
+        && existing().status == 'active'
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // 12. Stocktakes (Manager/Admin required for approval/rejection)
+    match /stocktakes/{stocktakeId} {
+      allow get: if isValidId(stocktakeId) && isActiveMember();
+      allow list: if isActiveMember();
+      allow create: if isValidId(stocktakeId) && isWarehouseOps() && isValidStocktake(incoming())
+        && incoming().status == 'in_progress'
+        && incoming().createdByUid == request.auth.uid;
+      allow update: if isValidId(stocktakeId) && isValidStocktake(incoming())
+        && incoming().createdAt == existing().createdAt
+        && (
+          (isManager() && existing().status in ['in_progress', 'pending_approval']
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'countedSkus', 'totalSystemQty', 'totalPhysicalQty', 'totalVariance',
+              'absoluteVariance', 'accuracyPercent', 'approvedByUid', 'approvedByName', 'approvedAt', 'updatedAt'
+            ])) ||
+          (isWarehouseOps() && existing().status == 'in_progress'
+            && incoming().status in ['in_progress', 'pending_approval']
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'countedSkus', 'totalSystemQty', 'totalPhysicalQty', 'totalVariance',
+              'absoluteVariance', 'accuracyPercent', 'updatedAt'
+            ]))
+        );
+      allow delete: if isValidId(stocktakeId) && isAdmin() && existing().status == 'in_progress';
+    }
+
+    // 13. Stocktake Lines
+    match /stocktake_lines/{lineId} {
+      allow get: if isValidId(lineId) && isActiveMember();
+      allow list: if isActiveMember();
+      allow create: if isValidId(lineId) && isWarehouseOps() && isValidStocktakeLine(incoming());
+      allow update: if isValidId(lineId) && isWarehouseOps() && isValidStocktakeLine(incoming())
+        && incoming().stocktakeId == existing().stocktakeId
+        && incoming().productId == existing().productId
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'physicalQty', 'recountQty', 'variance', 'counted', 'recountRequested', 'countedByUid', 'notes', 'updatedAt'
+        ]);
+      allow delete: if isValidId(lineId) && isAdmin();
+    }
+
+    // 14. Stock Adjustments (Manager/Admin required to approve/reject)
+    match /adjustments/{adjustmentId} {
+      allow get: if isValidId(adjustmentId) && isActiveMember();
+      allow list: if isActiveMember();
+      allow create: if isValidId(adjustmentId) && isWarehouseOps() && isValidAdjustment(incoming())
+        && incoming().status == 'pending'
+        && incoming().requestedByUid == request.auth.uid;
+      allow update: if isValidId(adjustmentId) && isManager() && isValidAdjustment(incoming())
+        && incoming().createdAt == existing().createdAt
+        && existing().status == 'pending'
+        && incoming().status in ['approved', 'rejected']
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'previousBalance', 'newBalance', 'approvedByUid', 'approvedByName', 'approvedAt', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // 15. Transfers (Append-only completed transfers)
+    match /transfers/{transferId} {
+      allow get: if isValidId(transferId) && isActiveMember();
+      allow list: if isActiveMember();
+      allow create: if isValidId(transferId) && isWarehouseOps() && isValidTransfer(incoming());
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // 16. Customer Returns (Manager/Admin required to approve/reject)
+    match /returns/{returnId} {
+      allow get: if isValidId(returnId) && isActiveMember();
+      allow list: if isActiveMember();
+      allow create: if isValidId(returnId) && isWarehouseOps() && isValidReturn(incoming())
+        && incoming().status == 'pending'
+        && incoming().requestedByUid == request.auth.uid;
+      allow update: if isValidId(returnId) && isManager() && isValidReturn(incoming())
+        && incoming().createdAt == existing().createdAt
+        && existing().status == 'pending'
+        && incoming().status in ['approved', 'rejected']
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'approvedByUid', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // 17. Barcode Scans (Append-only scan log)
+    match /barcode_scans/{scanId} {
+      allow get: if isValidId(scanId) && isActiveMember();
+      allow list: if isActiveMember();
+      allow create: if isValidId(scanId) && isWarehouseOps() && isValidBarcodeScan(incoming());
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // 18. Notifications
+    match /notifications/{notificationId} {
+      allow get: if isValidId(notificationId) && isActiveMember();
+      allow list: if isActiveMember();
+      allow create: if isValidId(notificationId) && isWarehouseOps() && isValidNotification(incoming());
+      allow update: if isValidId(notificationId) && isActiveMember() && isValidNotification(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['read']);
+      allow delete: if isValidId(notificationId) && isAdmin();
+    }
+
+    // 19. Audit Logs (Strictly Append-Only)
+    match /audit_logs/{logId} {
+      allow get: if isValidId(logId) && (isAdmin() || isManager() || (isActiveMember() && existing().performedByUid == request.auth.uid));
+      allow list: if isAdmin() || isManager() || (isActiveMember() && resource.data.performedByUid == request.auth.uid);
+      allow create: if isValidId(logId) && isActiveMember() && isValidAuditLog(incoming());
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // 20. System Config (Seeding sentinel & settings)
+    match /system_config/{configId} {
+      allow get: if isValidId(configId) && isActiveMember();
+      allow list: if isAdmin();
+      allow create: if isValidId(configId) && isAdmin()
+        && incoming().keys().hasOnly(['seeded', 'seededAt', 'seededByUid', 'updatedAt'])
+        && isNonEmptyString(incoming().updatedAt, 64);
+      allow update: if isValidId(configId) && isAdmin()
+        && incoming().keys().hasOnly(['seeded', 'seededAt', 'seededByUid', 'updatedAt'])
+        && isNonEmptyString(incoming().updatedAt, 64);
+      allow delete: if false;
+    }
+
+    // 21. Connection Test Sentinel (read-only ping for testConnection())
+    match /test/connection {
+      allow get: if isSignedIn();
+    }
+  }
+}
